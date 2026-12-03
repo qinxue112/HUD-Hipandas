@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+data/
+result/
+data_assets/
+hud/frozen/model.py
+hud/frozen/metrics.py
+hud/noise_model.py
+hud/ops.py
