@@ -1,0 +1,6 @@
+numpy
+scipy
+scikit-image
+Pillow>=9.1
+torch
+kornia

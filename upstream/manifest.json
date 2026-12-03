@@ -1,0 +1,343 @@
+{
+  "commit": "7daede585c918496f1b6e3361b331c5f9c02592d",
+  "files": {
+    "hud/ops.py": {
+      "sources": {
+        "utils/spectral_tools.py": "1a25bef792d95e97163187d058b79ccccfa73862406567accb9cd1234ceb7700",
+        "utils/common.py": "6aea24c091263a133173508e9f0f1f808d289fea18817916c3c9b965cf19ab30"
+      },
+      "sha256": "1804a4798c0577f899735ec76436b09c4a4e1ef7ed385157d4eb277162bbe97c",
+      "edits": [
+        [
+          0,
+          3,
+          "# Operators extracted from the frozen Jingtian archive; only utils.mtf is locally qualified.\nimport random\nimport numpy as np\n"
+        ],
+        [
+          4,
+          13,
+          "import torch.nn.functional as F\nfrom torch.nn.functional import conv2d, pad\n"
+        ],
+        [
+          34,
+          35,
+          ""
+        ],
+        [
+          53,
+          54,
+          ""
+        ],
+        [
+          87,
+          88,
+          ""
+        ],
+        [
+          110,
+          111,
+          ""
+        ],
+        [
+          150,
+          151,
+          ""
+        ],
+        [
+          178,
+          203,
+          ""
+        ],
+        [
+          211,
+          614,
+          ""
+        ],
+        [
+          624,
+          626,
+          "    random.seed(seed)\n"
+        ],
+        [
+          644,
+          645,
+          ""
+        ],
+        [
+          658,
+          793,
+          ""
+        ],
+        [
+          805,
+          806,
+          ""
+        ],
+        [
+          815,
+          817,
+          "    lp_hsi = mtf(hsi, 'none', ratio, mode='replicate')  # 应用MTF低通滤波\n    return imresize(lp_hsi, ratio=1/ratio)\n"
+        ]
+      ]
+    },
+    "hud/frozen/model.py": {
+      "sources": {
+        "model.py": "b545d6da487a6ad1da6395f5ff64105019219011396d7b8771f6cbbefc6a06fd"
+      },
+      "sha256": "a99eba008b8589fb73dff1a640bd76da14e8d96d04d85b179a3a837601517bb0",
+      "edits": [
+        [
+          19,
+          19,
+          "import torch.nn.functional as F\n"
+        ],
+        [
+          144,
+          144,
+          "class ResidualVBlock(nn.Module):\n    \"\"\"Lightweight residual block used inside the GSRN V adapter.\"\"\"\n    def __init__(self, in_channels, out_channels, bias=True):\n        super().__init__()\n        self.body = nn.Sequential(\n            nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=bias),\n            nn.ReLU(inplace=True),\n            nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=bias),\n            nn.ReLU(inplace=True),\n        )\n        self.skip = (\n            nn.Identity()\n            if in_channels == out_channels\n            else nn.Conv2d(in_channels, out_channels, 1, bias=bias)\n        )\n\n    def forward(self, x):\n        return self.skip(x) + 0.1 * self.body(x)\n\n\nclass ConditionalVGuidance(nn.Module):\n    \"\"\"Condition a V feature correction on V, PAN and signed prior evidence.\"\"\"\n    def __init__(self, channels, bias=True):\n        super().__init__()\n        self.context = nn.Sequential(\n            nn.Conv2d(3 * channels, channels, 3, padding=1, bias=bias),\n            nn.ReLU(inplace=True),\n        )\n        self.gate = nn.Sequential(\n            nn.Conv2d(channels, channels, 1, bias=bias),\n        )\n        self.delta = nn.Sequential(\n            nn.Conv2d(channels, channels, 3, padding=1, bias=bias),\n        )\n        if self.gate[-1].bias is not None:\n            nn.init.constant_(self.gate[-1].bias, -1.5)\n\n    def forward(self, feature, pan_feature, prior_feature):\n        if feature.shape != pan_feature.shape or feature.shape != prior_feature.shape:\n            raise ValueError(\"feature, pan_feature and prior_feature must have the same shape\")\n        context = self.context(torch.cat([feature, pan_feature, prior_feature], dim=1))\n        gate = torch.sigmoid(self.gate(context))\n        delta = torch.tanh(self.delta(context))\n        self.last_gate_mean = gate.detach().mean()\n        return feature + gate * delta\n\n\nclass GuidedResidualVUNet(nn.Module):\n    \"\"\"Base-preserving three-scale residual U-Net for a fused GSRN V feature.\"\"\"\n    def __init__(\n        self,\n        feature_channels,\n        prior_channels=0,\n        adapter_channels=32,\n        residual_scale=0.1,\n        bias=True,\n    ):\n        super().__init__()\n        if adapter_channels <= 0:\n            raise ValueError(\"adapter_channels must be positive\")\n        if residual_scale < 0:\n            raise ValueError(\"residual_scale must be non-negative\")\n        self.feature_channels = feature_channels\n        self.prior_channels = prior_channels\n        self.residual_scale = residual_scale\n\n        self.feature_head = conv2d(\n            feature_channels, adapter_channels, 1,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        self.pan_head = conv2d(\n            feature_channels, adapter_channels, 1,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        if prior_channels > 0:\n            self.prior_head = conv2d(\n                prior_channels, adapter_channels, 3,\n                bias=bias, bn=False, act=nn.LeakyReLU(0.1, inplace=True),\n            )\n        else:\n            self.prior_head = None\n\n        self.enc0 = ResidualVBlock(adapter_channels, adapter_channels, bias=bias)\n        self.down1 = conv2d(\n            adapter_channels, adapter_channels, 3, stride=2, padding=1,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        self.enc1 = ResidualVBlock(adapter_channels, adapter_channels, bias=bias)\n        self.down2 = conv2d(\n            adapter_channels, adapter_channels, 3, stride=2, padding=1,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        self.bottleneck = ResidualVBlock(adapter_channels, adapter_channels, bias=bias)\n\n        self.dec1 = ResidualVBlock(2 * adapter_channels, adapter_channels, bias=bias)\n        self.dec0 = ResidualVBlock(2 * adapter_channels, adapter_channels, bias=bias)\n\n        self.pan_down1 = conv2d(\n            adapter_channels, adapter_channels, 3,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        self.pan_down2 = conv2d(\n            adapter_channels, adapter_channels, 3,\n            bias=bias, bn=False, act=nn.ReLU(inplace=True),\n        )\n        if prior_channels > 0:\n            self.prior_down1 = conv2d(\n                adapter_channels, adapter_channels, 3,\n                bias=bias, bn=False, act=nn.LeakyReLU(0.1, inplace=True),\n            )\n            self.prior_down2 = conv2d(\n                adapter_channels, adapter_channels, 3,\n                bias=bias, bn=False, act=nn.LeakyReLU(0.1, inplace=True),\n            )\n\n        self.guide_enc0 = ConditionalVGuidance(adapter_channels, bias=bias)\n        self.guide_enc1 = ConditionalVGuidance(adapter_channels, bias=bias)\n        self.guide_bottleneck = ConditionalVGuidance(adapter_channels, bias=bias)\n        self.guide_dec1 = ConditionalVGuidance(adapter_channels, bias=bias)\n        self.guide_dec0 = ConditionalVGuidance(adapter_channels, bias=bias)\n\n        self.out_tail = nn.Conv2d(adapter_channels, feature_channels, 3, padding=1, bias=bias)\n        nn.init.zeros_(self.out_tail.weight)\n        if self.out_tail.bias is not None:\n            nn.init.zeros_(self.out_tail.bias)\n        self.last_correction_abs_mean = None\n        self.last_correction_std = None\n        self.last_correction_max_abs = None\n        self.last_base_abs_mean = None\n\n    @staticmethod\n    def _upsample_and_fuse(x, skip, block):\n        x = F.interpolate(x, size=skip.shape[-2:], mode=\"bilinear\", align_corners=False)\n        return block(torch.cat([x, skip], dim=1))\n\n    def _prior_pyramid(self, prior_map, reference):\n        if self.prior_head is None:\n            zero = torch.zeros_like(reference)\n            zero1 = F.avg_pool2d(zero, kernel_size=2, stride=2)\n            zero2 = F.avg_pool2d(zero1, kernel_size=2, stride=2)\n            return zero, zero1, zero2\n        if prior_map is None:\n            raise ValueError(\"prior_map is required by the guided GSRN V U-Net\")\n        if prior_map.shape[1] != self.prior_channels:\n            raise ValueError(\"prior_map channel count must match prior_channels\")\n        if prior_map.shape[-2:] != reference.shape[-2:]:\n            raise ValueError(\"prior_map and adapter features must have the same spatial shape\")\n        prior0 = self.prior_head(prior_map)\n        prior1 = self.prior_down1(F.avg_pool2d(prior0, kernel_size=2, stride=2))\n        prior2 = self.prior_down2(F.avg_pool2d(prior1, kernel_size=2, stride=2))\n        return prior0, prior1, prior2\n\n    def forward(self, base_feature, pan_feature, prior_map=None):\n        if base_feature.shape != pan_feature.shape:\n            raise ValueError(\"base_feature and pan_feature must have the same shape\")\n\n        feature0 = self.feature_head(base_feature)\n        pan0 = self.pan_head(pan_feature)\n        pan1 = self.pan_down1(F.avg_pool2d(pan0, kernel_size=2, stride=2))\n        pan2 = self.pan_down2(F.avg_pool2d(pan1, kernel_size=2, stride=2))\n        prior0, prior1, prior2 = self._prior_pyramid(prior_map, feature0)\n\n        enc0 = self.guide_enc0(self.enc0(feature0), pan0, prior0)\n        enc1 = self.guide_enc1(self.enc1(self.down1(enc0)), pan1, prior1)\n        center = self.guide_bottleneck(self.bottleneck(self.down2(enc1)), pan2, prior2)\n\n        dec1 = self._upsample_and_fuse(center, enc1, self.dec1)\n        dec1 = self.guide_dec1(dec1, pan1, prior1)\n        dec0 = self._upsample_and_fuse(dec1, enc0, self.dec0)\n        dec0 = self.guide_dec0(dec0, pan0, prior0)\n        correction = torch.tanh(self.out_tail(dec0))\n        base_rms = torch.sqrt(\n            base_feature.detach().square().mean(dim=(-2, -1), keepdim=True) + 1e-12\n        )\n        scaled_correction = self.residual_scale * base_rms * correction\n        detached_correction = scaled_correction.detach()\n        self.last_correction_abs_mean = detached_correction.abs().mean()\n        self.last_correction_std = detached_correction.std(unbiased=False)\n        self.last_correction_max_abs = detached_correction.abs().max()\n        self.last_base_abs_mean = base_feature.detach().abs().mean()\n        return base_feature + scaled_correction\n\n    def diagnostics(self):\n        def scalar(value):\n            return float(\"nan\") if value is None else float(value.cpu())\n\n        correction_abs_mean = scalar(self.last_correction_abs_mean)\n        base_abs_mean = scalar(self.last_base_abs_mean)\n        return {\n            \"correction_abs_mean\": correction_abs_mean,\n            \"correction_std\": scalar(self.last_correction_std),\n            \"correction_max_abs\": scalar(self.last_correction_max_abs),\n            \"correction_to_base_ratio\": correction_abs_mean / max(base_abs_mean, 1e-12),\n            \"out_tail_weight_norm\": float(self.out_tail.weight.detach().norm().cpu()),\n            \"gate_enc0_mean\": scalar(getattr(self.guide_enc0, \"last_gate_mean\", None)),\n            \"gate_enc1_mean\": scalar(getattr(self.guide_enc1, \"last_gate_mean\", None)),\n            \"gate_bottleneck_mean\": scalar(getattr(self.guide_bottleneck, \"last_gate_mean\", None)),\n            \"gate_dec1_mean\": scalar(getattr(self.guide_dec1, \"last_gate_mean\", None)),\n            \"gate_dec0_mean\": scalar(getattr(self.guide_dec0, \"last_gate_mean\", None)),\n        }\n\n\nclass NoiseResBlock(nn.Module):\n    def __init__(self, channels):\n        super().__init__()\n        self.body = nn.Sequential(\n            nn.Conv2d(channels, channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n            nn.Conv2d(channels, channels, kernel_size=3, padding=1),\n        )\n\n    def forward(self, x):\n        return x + 0.1 * self.body(x)\n\n\nclass NoiseNet(nn.Module):\n    \"\"\"Lightweight per-band noise-strength estimator.\"\"\"\n    def __init__(self, nbands, feat_channels=64, num_blocks=4, sigma_max=0.5, out_channels=None):\n        super().__init__()\n        self.nbands = nbands\n        self.out_channels = nbands if out_channels is None else out_channels\n        self.sigma_max = sigma_max\n        self.head = nn.Sequential(\n            nn.Conv2d(nbands, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n        )\n        self.body = nn.Sequential(*[NoiseResBlock(feat_channels) for _ in range(num_blocks)])\n        self.tail = nn.Sequential(\n            nn.Conv2d(feat_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n            nn.Conv2d(feat_channels, self.out_channels, kernel_size=3, padding=1),\n        )\n\n    def forward(self, x):\n        feat = self.head(x)\n        feat = self.body(feat)\n        raw = self.tail(feat)\n        return torch.sigmoid(raw) * self.sigma_max\n\n\nclass SignedPriorNet(nn.Module):\n    \"\"\"Lightweight per-band signed residual estimator.\"\"\"\n    def __init__(self, nbands, feat_channels=64, num_blocks=4, residual_max=0.2, out_channels=None, in_channels=None):\n        super().__init__()\n        if residual_max <= 0:\n            raise ValueError(\"residual_max must be positive\")\n        self.nbands = nbands\n        self.in_channels = nbands if in_channels is None else in_channels\n        self.out_channels = nbands if out_channels is None else out_channels\n        self.residual_max = residual_max\n        self.head = nn.Sequential(\n            nn.Conv2d(self.in_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n        )\n        self.body = nn.Sequential(*[NoiseResBlock(feat_channels) for _ in range(num_blocks)])\n        self.tail = nn.Sequential(\n            nn.Conv2d(feat_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n            nn.Conv2d(feat_channels, self.out_channels, kernel_size=3, padding=1),\n        )\n\n    def forward(self, x):\n        feat = self.head(x)\n        feat = self.body(feat)\n        raw = self.tail(feat)\n        return torch.tanh(raw) * self.residual_max\n\n\nclass ObservableResidualPriorNet(nn.Module):\n    \"\"\"Estimate a PAN-carried signed HSI detail prior and its uncertainty.\n\n    The network does not synthesize an unconstrained residual. It predicts a\n    band-wise amplitude map that modulates a normalized PAN high-frequency\n    carrier. A second head predicts the spatially varying Laplace scale used\n    by the heteroscedastic residual loss and confidence shrinkage.\n    \"\"\"\n    def __init__(\n        self,\n        nbands,\n        feat_channels=64,\n        num_blocks=4,\n        residual_max=0.2,\n        uncertainty_min=1e-4,\n        uncertainty_max=None,\n        uncertainty_init=None,\n        eps=1e-6,\n    ):\n        super().__init__()\n        if residual_max <= 0:\n            raise ValueError(\"residual_max must be positive\")\n        if uncertainty_min <= 0:\n            raise ValueError(\"uncertainty_min must be positive\")\n        if uncertainty_max is None:\n            uncertainty_max = residual_max\n        if uncertainty_max <= uncertainty_min:\n            raise ValueError(\"uncertainty_max must be greater than uncertainty_min\")\n        if uncertainty_init is None:\n            uncertainty_init = 0.25 * residual_max\n        if not uncertainty_min < uncertainty_init < uncertainty_max:\n            raise ValueError(\"uncertainty_init must lie inside the uncertainty range\")\n\n        self.nbands = nbands\n        self.residual_max = float(residual_max)\n        self.uncertainty_min = float(uncertainty_min)\n        self.uncertainty_max = float(uncertainty_max)\n        self.eps = float(eps)\n\n        in_channels = 2 * nbands + 1\n        self.head = nn.Sequential(\n            nn.Conv2d(in_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n        )\n        self.body = nn.Sequential(*[NoiseResBlock(feat_channels) for _ in range(num_blocks)])\n        self.tail_feature = nn.Sequential(\n            nn.Conv2d(feat_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n        )\n        self.tail = nn.Conv2d(feat_channels, 2 * nbands, kernel_size=3, padding=1)\n\n        # Start from a neutral zero prior. The uncertainty head starts at a\n        # moderate scale, so confidence grows only after the mean is learned.\n        nn.init.zeros_(self.tail.weight)\n        nn.init.zeros_(self.tail.bias)\n        init_ratio = (uncertainty_init - uncertainty_min) / (uncertainty_max - uncertainty_min)\n        init_logit = torch.log(torch.tensor(init_ratio / (1.0 - init_ratio))).item()\n        with torch.no_grad():\n            self.tail.bias[nbands:].fill_(init_logit)\n\n    def forward(self, hsi_low, pan_high, sigma_hr):\n        if hsi_low.ndim != 4 or pan_high.ndim != 4 or sigma_hr.ndim != 4:\n            raise ValueError(\"hsi_low, pan_high and sigma_hr must be four-dimensional tensors\")\n        if hsi_low.shape != sigma_hr.shape:\n            raise ValueError(\"hsi_low and sigma_hr must have the same shape\")\n        if hsi_low.shape[1] != self.nbands:\n            raise ValueError(\"hsi_low channel count must match nbands\")\n        if pan_high.shape[0] != hsi_low.shape[0] or pan_high.shape[1] != 1:\n            raise ValueError(\"pan_high must have matching batch size and one channel\")\n        if pan_high.shape[-2:] != hsi_low.shape[-2:]:\n            raise ValueError(\"all OSRP inputs must have the same spatial shape\")\n\n        pan_rms = torch.sqrt(torch.mean(pan_high * pan_high, dim=(-2, -1), keepdim=True) + self.eps)\n        pan_carrier = torch.tanh(pan_high / (pan_rms + self.eps))\n        context = torch.cat([hsi_low, sigma_hr, pan_carrier], dim=1)\n        raw = self.tail(self.tail_feature(self.body(self.head(context))))\n        raw_amplitude, raw_uncertainty = torch.chunk(raw, 2, dim=1)\n\n        amplitude = torch.tanh(raw_amplitude) * self.residual_max\n        residual_mean = amplitude * pan_carrier\n        uncertainty = self.uncertainty_min + (\n            self.uncertainty_max - self.uncertainty_min\n        ) * torch.sigmoid(raw_uncertainty)\n        return residual_mean, uncertainty, amplitude, pan_carrier\n\n\nclass SigmaHRRefiner(nn.Module):\n    \"\"\"PAN-guided HR redistribution for LR noise-risk maps.\"\"\"\n    def __init__(self, nbands, scale=4, beta=0.1, pan_c=1, feat_channels=64):\n        super().__init__()\n        if scale <= 0:\n            raise ValueError(\"scale must be positive\")\n        if beta < 0:\n            raise ValueError(\"beta must be non-negative\")\n        self.nbands = nbands\n        self.scale = scale\n        self.beta = beta\n        self.pan_c = pan_c\n        in_channels = 2 * nbands + pan_c * scale * scale\n        self.head = nn.Sequential(\n            nn.Conv2d(in_channels, feat_channels, kernel_size=3, padding=1),\n            nn.LeakyReLU(0.2, inplace=True),\n        )\n        self.body = nn.Sequential(\n            NoiseResBlock(feat_channels),\n            NoiseResBlock(feat_channels),\n        )\n        self.tail = nn.Conv2d(feat_channels, nbands * scale * scale, kernel_size=3, padding=1)\n        nn.init.zeros_(self.tail.weight)\n        nn.init.zeros_(self.tail.bias)\n\n    def forward(self, lrhs, sigma_lr, pan_hr):\n        if lrhs.shape != sigma_lr.shape:\n            raise ValueError(\"lrhs and sigma_lr must have the same shape\")\n        if lrhs.shape[1] != self.nbands:\n            raise ValueError(\"lrhs channel count must match nbands\")\n        if pan_hr.shape[0] != lrhs.shape[0] or pan_hr.shape[1] != self.pan_c:\n            raise ValueError(\"pan_hr must have matching batch size and pan_c channels\")\n        expected_hw = (lrhs.shape[-2] * self.scale, lrhs.shape[-1] * self.scale)\n        if tuple(pan_hr.shape[-2:]) != expected_hw:\n            raise ValueError(\"pan_hr spatial shape must be %s\" % (expected_hw,))\n\n        pan_lr = F.pixel_unshuffle(pan_hr, self.scale)\n        feat = self.head(torch.cat([lrhs, sigma_lr, pan_lr], dim=1))\n        feat = self.body(feat)\n        delta = F.pixel_shuffle(self.tail(feat), self.scale)\n        block_mean = F.avg_pool2d(delta, kernel_size=self.scale, stride=self.scale)\n        delta = delta - F.interpolate(block_mean, scale_factor=self.scale, mode=\"nearest\")\n        sigma_base = F.interpolate(sigma_lr, scale_factor=self.scale, mode=\"nearest\")\n        sigma_hr = torch.clamp(sigma_base + self.beta * delta, 0.0, 1.0)\n        return sigma_hr, sigma_base, delta\n\n\n"
+        ],
+        [
+          169,
+          170,
+          "                 softmax_U=True,\n                 use_sigma_v=False):\n"
+        ],
+        [
+          175,
+          175,
+          "        self.use_sigma_v = use_sigma_v\n        self.hsi_c = hsi_c\n        self.out_channels = hsi_c\n"
+        ],
+        [
+          205,
+          205,
+          "        v_hsi_c = 2 * hsi_c if use_sigma_v else hsi_c\n"
+        ],
+        [
+          206,
+          207,
+          "            v_hsi_c, n_feat, 3, \n"
+        ],
+        [
+          231,
+          232,
+          "        B, DD, HH, WW = x.shape\n"
+        ],
+        [
+          234,
+          235,
+          "        U = U.reshape(B, DD, -1)  # 展平空间维度：[batch, hsi_c, (H/8)*(W/8)]\n"
+        ],
+        [
+          252,
+          253,
+          "        B, DD, HH, WW = hsi.shape\n"
+        ],
+        [
+          268,
+          269,
+          "        V = V.reshape(B, -1, HH * WW)\n"
+        ],
+        [
+          271,
+          272,
+          "    def forward(self, hsi, pan, sigma_hat=None):\n"
+        ],
+        [
+          277,
+          278,
+          ""
+        ],
+        [
+          284,
+          285,
+          "        B, DD, HH, WW = hsi.shape\n"
+        ],
+        [
+          288,
+          289,
+          "        if self.use_sigma_v:\n            if sigma_hat is None:\n                sigma_hat = torch.zeros_like(hsi)\n            if sigma_hat.shape != hsi.shape:\n                raise ValueError(\"sigma_hat must have the same shape as hsi\")\n            hsi_for_v = torch.cat([hsi, sigma_hat], dim=1)\n        else:\n            hsi_for_v = hsi\n        V = self.getV(hsi_for_v, pan)\n"
+        ],
+        [
+          293,
+          294,
+          "        y = y.reshape(B, self.out_channels, HH, WW)\n"
+        ],
+        [
+          296,
+          296,
+          "\n\n\n\n"
+        ],
+        [
+          315,
+          316,
+          "                 softmax_U=True,\n                 use_prior_v=False,\n                 prior_channels=1,\n                 use_v_resunet=False,\n                 v_resunet_channels=32,\n                 v_resunet_scale=0.1):\n"
+        ],
+        [
+          321,
+          321,
+          "        self.use_prior_v = use_prior_v\n        self.prior_channels = prior_channels\n        self.use_v_resunet = use_v_resunet\n"
+        ],
+        [
+          349,
+          349,
+          "        v_hsi_c = hsi_c + prior_channels if use_prior_v else hsi_c\n"
+        ],
+        [
+          350,
+          351,
+          "            v_hsi_c, n_feat, 3,\n"
+        ],
+        [
+          354,
+          355,
+          "            pan_c, n_feat, 3,\n"
+        ],
+        [
+          361,
+          361,
+          "        if use_v_resunet:\n            self.NetV_resunet = GuidedResidualVUNet(\n                n_feat,\n                prior_channels=prior_channels if use_prior_v else 0,\n                adapter_channels=v_resunet_channels,\n                residual_scale=v_resunet_scale,\n                bias=bias,\n            )\n        else:\n            self.NetV_resunet = None\n"
+        ],
+        [
+          372,
+          373,
+          "    def getV(self, hsi, pan, prior_map=None):\n"
+        ],
+        [
+          377,
+          378,
+          "        pan_guide = pan_feat\n\n"
+        ],
+        [
+          380,
+          380,
+          "        if self.use_v_resunet:\n            hsi_feat = self.NetV_resunet(hsi_feat, pan_guide, prior_map)\n"
+        ],
+        [
+          387,
+          389,
+          "\n    def v_resunet_diagnostics(self):\n        if self.NetV_resunet is None:\n            return {}\n        return self.NetV_resunet.diagnostics()\n\n    def forward(self, hsi, pan, mode='test', prior_map=None):\n"
+        ],
+        [
+          407,
+          408,
+          "        if self.use_prior_v:\n            if prior_map is None:\n                raise ValueError(\"prior_map is required when use_prior_v=True\")\n            expected_shape = (hsi.shape[0], self.prior_channels, hsi.shape[-2], hsi.shape[-1])\n            if tuple(prior_map.shape) != expected_shape:\n                raise ValueError(\"prior_map must have shape %s\" % (expected_shape,))\n            hsi_for_v = torch.cat([hsi, prior_map], dim=1)\n        else:\n            hsi_for_v = hsi\n        V = self.getV(hsi_for_v, pan, prior_map=prior_map)\n"
+        ],
+        [
+          409,
+          412,
+          "        residual = torch.bmm(U, V)\n        residual = residual.reshape(1, DD, HH, WW)\n        y = residual + hsi\n"
+        ],
+        [
+          457,
+          458,
+          "        return self.main(hsi)\n"
+        ]
+      ]
+    },
+    "hud/frozen/metrics.py": {
+      "sources": {
+        "utils/metrics.py": "05b704c1aaf3b0109f8eff476bf01c1da15f5457b2765b8bc0fa01844ac3fe0a"
+      },
+      "sha256": "05b704c1aaf3b0109f8eff476bf01c1da15f5457b2765b8bc0fa01844ac3fe0a",
+      "edits": []
+    },
+    "hud/noise_model.py": {
+      "sources": {
+        "utils/noise_model.py": "dc2bcf3270d82251457a1b4e38ad5e97dd65a7c897d0dfac4708259c1cc50f54"
+      },
+      "sha256": "4ec88d375af82097ec35a0ddf5dfcd9569c8b5f193658a70fd5afd3935298c47",
+      "edits": [
+        [
+          0,
+          13,
+          "import numpy as np\n"
+        ],
+        [
+          14,
+          28,
+          ""
+        ],
+        [
+          41,
+          42,
+          ""
+        ],
+        [
+          53,
+          54,
+          ""
+        ],
+        [
+          73,
+          74,
+          ""
+        ],
+        [
+          109,
+          152,
+          ""
+        ],
+        [
+          194,
+          195,
+          "\n"
+        ],
+        [
+          196,
+          197,
+          ""
+        ],
+        [
+          251,
+          252,
+          "\n"
+        ],
+        [
+          253,
+          254,
+          ""
+        ],
+        [
+          287,
+          288,
+          "\n"
+        ],
+        [
+          289,
+          290,
+          ""
+        ],
+        [
+          361,
+          362,
+          ""
+        ],
+        [
+          413,
+          414,
+          "\n"
+        ],
+        [
+          415,
+          416,
+          ""
+        ],
+        [
+          466,
+          467,
+          "\n"
+        ],
+        [
+          468,
+          469,
+          ""
+        ]
+      ]
+    },
+    "data_assets/ikonos_spec_resp.mat": {
+      "sources": {
+        "utils/srf/ikonos_spec_resp.mat": "039b5db00616eced50e41a6232b0b5a3e672e98efba0a90357b6e206030cfb17"
+      },
+      "sha256": "039b5db00616eced50e41a6232b0b5a3e672e98efba0a90357b6e206030cfb17"
+    }
+  }
+}
