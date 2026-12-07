@@ -51,10 +51,10 @@ result/. The smoke run is only an execution check.
 If you use HUD-Hipandas in your research, please cite:
 
 ```bibtex
-@inproceedings{zhang2027hudhipandas,
+@inproceedings{HUD-Hipandas,
   title     = {Hierarchical Uncertainty Decomposition for Single-Stage {PAN}-Guided Hyperspectral Image Denoising and Super-Resolution},
   author    = {Zhang, Fangzhou and Cao, Yue and Zhang, Liguo and Li, Sizhao and Zhang, Yu and Zhou, Wei and Chen, Zhenghao},
-  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence},
+  booktitle = {AAAI Conference on Artificial Intelligence (AAAI)},
   year      = {2027},
   url       = {https://github.com/qinxue112/HUD-Hipandas}
 }
